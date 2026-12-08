@@ -1167,7 +1167,7 @@ pub const SendFlags = packed struct {
     fastopen: bool = false,
 };
 
-pub fn sendFlagsToSys(flags: SendFlags) c_int {
+fn sendFlagsToSys(flags: SendFlags) c_int {
     var sys_flags: c_int = 0;
     const MSG = posix.system.MSG;
     if (builtin.os.tag != .windows and flags.no_signal) sys_flags |= MSG.NOSIGNAL;
