@@ -2429,7 +2429,17 @@ fn netSendImpl(_: ?*anyopaque, handle: Io.net.Socket.Handle, messages: []Io.net.
         .fastopen = flags.fastopen,
     };
 
-    for (messages, 0..) |*msg, i| {
+    // Linux batches up to 64 datagrams per `sendmmsg` syscall. The call is
+    // non-blocking (MSG_DONTWAIT): a full socket buffer falls back to the
+    // per-message async path below, which waits for writability.
+    var start: usize = 0;
+    if (comptime builtin.os.tag == .linux) {
+        const fast = sendMmsgLinux(handle, messages, zio_flags);
+        if (fast[0]) |err| return .{ err, fast[1] };
+        start = fast[1];
+    }
+
+    for (messages[start..], start..) |*msg, i| {
         const zio_addr = stdIoIpToZio(msg.address.*);
         const iovec = os_net.iovecConstFromSlice(msg.data_ptr[0..msg.data_len]);
 
@@ -2446,6 +2456,95 @@ fn netSendImpl(_: ?*anyopaque, handle: Io.net.Socket.Handle, messages: []Io.net.
         msg.data_len = sent;
     }
     return .{ null, messages.len };
+}
+
+const max_sendmmsg_slots = 64;
+
+/// Submit a batch of datagrams with one Linux `sendmmsg` syscall per 64
+/// messages. Returns the number of datagrams accepted by the kernel and an
+/// error when the syscall failed after a possibly non-empty prefix.
+fn sendMmsgLinux(
+    handle: Io.net.Socket.Handle,
+    messages: []Io.net.OutgoingMessage,
+    flags: os_net.SendFlags,
+) struct { ?Io.net.Socket.SendError, usize } {
+    if (comptime builtin.os.tag != .linux) return .{ null, 0 };
+    var sys_flags: u32 = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
+    if (flags.confirm and @hasDecl(std.posix.MSG, "CONFIRM")) {
+        sys_flags |= std.posix.MSG.CONFIRM;
+    }
+    if (flags.dont_route and @hasDecl(std.posix.MSG, "DONTROUTE")) {
+        sys_flags |= std.posix.MSG.DONTROUTE;
+    }
+    if (flags.eor and @hasDecl(std.posix.MSG, "EOR")) {
+        sys_flags |= std.posix.MSG.EOR;
+    }
+    if (flags.oob and @hasDecl(std.posix.MSG, "OOB")) {
+        sys_flags |= std.posix.MSG.OOB;
+    }
+    if (flags.fastopen and @hasDecl(std.posix.MSG, "FASTOPEN")) {
+        sys_flags |= std.posix.MSG.FASTOPEN;
+    }
+
+    var sent: usize = 0;
+    while (sent < messages.len) {
+        const count = @min(messages.len - sent, max_sendmmsg_slots);
+        var msgvec: [max_sendmmsg_slots]std.posix.system.mmsghdr = undefined;
+        var addrs: [max_sendmmsg_slots]zio_net.IpAddress = undefined;
+        var iovecs: [max_sendmmsg_slots]std.posix.iovec = undefined;
+        for (messages[sent..][0..count], 0..) |*msg, i| {
+            addrs[i] = stdIoIpToZio(msg.address.*);
+            iovecs[i] = .{
+                .base = @constCast(msg.data_ptr),
+                .len = msg.data_len,
+            };
+            msgvec[i] = .{
+                .hdr = .{
+                    .name = &addrs[i].any,
+                    .namelen = sockAddrLen(&addrs[i].any),
+                    .iov = (&iovecs[i])[0..1].ptr,
+                    .iovlen = 1,
+                    .control = if (msg.control.len == 0)
+                        null
+                    else
+                        @constCast(msg.control.ptr),
+                    .controllen = msg.control.len,
+                    .flags = 0,
+                },
+                .len = 0,
+            };
+        }
+        const rc = std.os.linux.sendmmsg(
+            stdIoHandleToZio(handle),
+            &msgvec,
+            @intCast(count),
+            sys_flags,
+        );
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                const n: usize = @intCast(rc);
+                for (messages[sent..][0..n], msgvec[0..n]) |*msg, *m| {
+                    msg.data_len = m.len;
+                }
+                sent += n;
+                if (n < count) return .{ null, sent };
+            },
+            .INTR => continue,
+            .AGAIN => return .{ null, sent },
+            .ACCES => return .{ error.AccessDenied, sent },
+            .CONNRESET => return .{ error.ConnectionResetByPeer, sent },
+            .MSGSIZE => return .{ error.MessageOversize, sent },
+            .NOBUFS, .NOMEM => return .{ error.SystemResources, sent },
+            .PIPE => return .{ error.SocketUnconnected, sent },
+            .AFNOSUPPORT => return .{ error.AddressFamilyUnsupported, sent },
+            .HOSTUNREACH => return .{ error.HostUnreachable, sent },
+            .NETUNREACH => return .{ error.NetworkUnreachable, sent },
+            .NOTCONN => return .{ error.SocketUnconnected, sent },
+            .NETDOWN => return .{ error.NetworkDown, sent },
+            else => return .{ error.Unexpected, sent },
+        }
+    }
+    return .{ null, sent };
 }
 
 fn recvErrToReadErr(err: ev.NetRecv.Error) Io.net.Stream.Reader.Error {
