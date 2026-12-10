@@ -2520,7 +2520,10 @@ fn sendMmsgLinux(
             @intCast(count),
             sys_flags,
         );
-        switch (std.posix.errno(rc)) {
+        // This is the raw syscall, so decode the -errno return directly.
+        // `std.posix.errno` follows libc semantics (only -1 is an error) and
+        // would misread the bit pattern as a successful huge count.
+        switch (std.os.linux.errno(rc)) {
             .SUCCESS => {
                 const n: usize = @intCast(rc);
                 for (messages[sent..][0..n], msgvec[0..n]) |*msg, *m| {
